@@ -821,6 +821,9 @@ static uint64_t stat_native_off_bank0 = 0, g_dcc_waves = 0, stat_tile_absorbed =
 static uint64_t stat_tile_issued = 0;
 static uint64_t stat_addr_order_mismatch = 0, stat_addr_unmapped = 0, stat_addr_mapped = 0;
 static uint64_t stat_ret_refused = 0, stat_acc_unstated = 0;
+/* Whether the access being traced moves one element, as a compile without vectorization
+ * makes every access. */
+static int g_scalar_access = 0;
 
 /* ADDR: their generator's address for the tile the kept read at loc opens. With A as
  * mat[head][k][out], their MAC for head-in-bank itr, k tile i and column group c sits at
@@ -837,20 +840,26 @@ static uint64_t dcc_mac_addr(tensor_info_t *t, const pim_phys_loc_t *loc) {
   int64_t itr = (int64_t)__pim_get_program_id() / g_groups;
   int64_t off = itr * K * M + (k / n) * K + (o / n) * n;
   /* A read off a tile corner has no tile of theirs. It keeps our address and is counted,
-   * and a reading at their addresses refuses the stream. */
+   * and a reading at their addresses refuses the stream. A scalar read is the exception: a
+   * scalar compile reads each column an element at a time, so TILE issues a MAC per column,
+   * 16 to a tile, and those past the first open a row inside the tile. Each is that tile's
+   * MAC, at the tile's address. */
   int vpc = t->values_per_col;
   int vpr = t->values_per_row;
-  if (k % n || o % n || t->elem_size != 2 || n != vpc || off % vpc ||
+  int inside = g_scalar_access;
+  if (((k % n || o % n) && !inside) || t->elem_size != 2 || n != vpc || off % vpc ||
       (has_slab(t) && off / vpc >= t->pack_cols)) {
     stat_addr_unmapped++;
     return 0;
   }
   /* Their order is column group outer, k tile inner, through every block of a head, so the
    * key runs on across the epoch's dispatches. Another order would read their aliasing
-   * through our schedule, so it is counted and the reading refuses it. */
+   * through our schedule, so it is counted and the reading refuses it. A scalar compile's
+   * MACs of one tile come one after another, so the same tile again is in order too. */
   int64_t key = ((o / n) * (K / n) + k / n);
   uint64_t ep = (__pim_persistent ? cur_dispatch >> PIM_TILE_BITS : cur_dispatch) + 1;
-  if (t->addr_disp == ep && key != t->addr_last + 1) stat_addr_order_mismatch++;
+  if (t->addr_disp == ep && key != t->addr_last + 1 && !(inside && key == t->addr_last))
+    stat_addr_order_mismatch++;
   t->addr_disp = ep;
   t->addr_last = key;
   stat_addr_mapped++;
@@ -2631,6 +2640,7 @@ static void pim_trace_access_range(uint64_t base_addr, uint64_t size,
   uint64_t n_elements = size / (uint64_t)elem_size;
   if (n_elements == 0)
     n_elements = 1;
+  g_scalar_access = n_elements == 1;
 
   /* The compiler told us how many lanes this access moves. We derived the same
    * number from the HOST-registered element size. They are the same physical
