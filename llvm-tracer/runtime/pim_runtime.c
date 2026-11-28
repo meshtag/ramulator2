@@ -541,7 +541,8 @@ void pim_init(const char *trace_file) {
             (int)__pim_layout_scheme, (int)__pim_placement_align);
     exit(1);
   }
-  if ((int)__pim_lanes != cfg_num_lanes) {
+  /* A kernel on fewer lanes than the machine has PEs leaves the rest idle. */
+  if ((int)__pim_lanes < 1 || (int)__pim_lanes > cfg_num_lanes) {
     fprintf(stderr, "[pim-runtime] ERROR: the kernel was compiled for %d lanes, and this "
                     "runtime models a PE per bank pair, %d lanes on %d banks\n",
             (int)__pim_lanes, cfg_num_lanes, cfg_num_flat_banks);
@@ -604,12 +605,13 @@ static int recv_lanes_of(int32_t word) {
 /* Values one lane's slab holds. A replicated tensor is whole in every lane. A partitioned
  * lane can touch far more than its even share when lanes overlap, as a conv halo does, so
  * its slab holds the whole tensor up to PIM_SLAB_CAP values, and twice the even share once
- * that passes the cap. */
+ * that passes the cap. The share is over the kernel's lanes, which idle PEs do not take. */
 #define PIM_SLAB_CAP 65536
 static int slab_values_per_lane(const tensor_info_t *t) {
   if (t->recv_lanes > 0)
     return t->num_elements;
-  int share2 = 2 * ((t->num_elements + cfg_num_lanes - 1) / cfg_num_lanes);
+  int lanes = (int)__pim_lanes;
+  int share2 = 2 * ((t->num_elements + lanes - 1) / lanes);
   if (share2 > PIM_SLAB_CAP)
     return share2;
   return t->num_elements < PIM_SLAB_CAP ? t->num_elements : PIM_SLAB_CAP;
