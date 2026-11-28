@@ -18,6 +18,7 @@ target_sources(
   impl/HBM2.cpp
   impl/HBM3.cpp
   impl/HBM3_PIM.cpp
+  impl/HBM3_PIM_B.cpp
 )
 
 target_link_libraries(

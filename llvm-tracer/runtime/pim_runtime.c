@@ -28,10 +28,19 @@ static const int cfg_num_channels = 1;
 static const int cfg_num_pch = 2;
 static const int cfg_num_bg = 4;
 static const int cfg_num_banks = 4; /* per bank group */
+/* Ranks (stack IDs) a pseudochannel holds: 1 on HBM-PIM A and PIM_ORG_RANKS on HBM-PIM B,
+ * DCC's HBM3_8Gb_2R organization (the HBM3_PIM_B device). The rank sits between the bank
+ * group and the pseudochannel in every address, and a ranked build writes it in the trace. */
+#ifdef PIM_ORG_RANKS
+static const int cfg_num_ranks = PIM_ORG_RANKS;
+#else
+static const int cfg_num_ranks = 1;
+#endif
 /* Copy of the organization the simulator decodes with, the HBM3_8Gb preset in
  * src/dram/impl/HBM3_PIM.cpp. Nothing checks that the two agree. The subarray count only
  * sets the capacity ceiling and takes no part in the address slicing. */
-static const int cfg_num_sa = 64;
+/* A rank more halves the subarrays, so a channel keeps the preset's 8 Gb. */
+static const int cfg_num_sa = 64 / cfg_num_ranks;
 static const int cfg_num_rows = 512;
 /* One column command moves internal_prefetch * dq = 2 * 128 = 256 bits on this part,
  * which is the HBM-PIM datapath, so the column index counts 256-bit words. Columns per
@@ -49,7 +58,7 @@ static const int cfg_data_width_bits = 16;
 /* The interleaved map shifts by log2 of every level and of the values one column holds,
  * so a count that is not a power of two would silently corrupt it. */
 #define PIM_POW2(v) ((v) > 0 && ((v) & ((v) - 1)) == 0)
-_Static_assert(PIM_POW2(cfg_num_channels) && PIM_POW2(cfg_num_pch) &&
+_Static_assert(PIM_POW2(cfg_num_channels) && PIM_POW2(cfg_num_pch) && PIM_POW2(cfg_num_ranks) &&
                    PIM_POW2(cfg_num_bg) && PIM_POW2(cfg_num_banks) &&
                    PIM_POW2(cfg_num_cols) && PIM_POW2(cfg_dq_bits / cfg_data_width_bits),
                "the interleaved map needs every level to be a power of two");
@@ -57,7 +66,7 @@ _Static_assert(PIM_POW2(cfg_num_channels) && PIM_POW2(cfg_num_pch) &&
 /* An HBM-PIM PE serves an even/odd bank pair (Lee et al. ISCA'21), so lane l owns banks 2l
  * and 2l+1, and pim_init refuses a kernel compiled for any other lane count. */
 static const int cfg_num_flat_banks =
-    cfg_num_channels * cfg_num_pch * cfg_num_bg * cfg_num_banks;
+    cfg_num_channels * cfg_num_pch * cfg_num_ranks * cfg_num_bg * cfg_num_banks;
 static const int cfg_num_lanes = cfg_num_flat_banks / 2;
 _Static_assert(cfg_num_banks % 2 == 0, "a bank pair must stay inside one bank group");
 
@@ -165,10 +174,6 @@ static int finalized = 0;
  * run must report its own counts and WARNs. */
 static struct {
   uint64_t bank_reads, bank_writes, reads, writes, ignored;
-  /* Operand deliveries NOT charged because the compiler said the value is replicated
-   * over only some of the banks. 0 whenever every split is single-axis, which is every
-   * mapping our own picker emits. */
-  uint64_t operand_repl_skips;
   /* Loads folded by the within-call DQ-word coalescer: lanes of ONE vector load that
    * land on the same DRAM column. */
   uint64_t load_coalesced;
@@ -282,10 +287,36 @@ static void refresh_dispatch_id(void) {
   cur_dispatch = __pim_persistent ? ((epoch << PIM_TILE_BITS) | tile) : epoch;
 }
 
-static int compute_global_bank(int ch, int pch, int bg, int bank) {
-  int banks_per_pch = cfg_num_bg * cfg_num_banks;
+static int compute_global_bank(int ch, int pch, int rank, int bg, int bank) {
+  int banks_per_rank = cfg_num_bg * cfg_num_banks;
+  int banks_per_pch = cfg_num_ranks * banks_per_rank;
   int banks_per_ch = cfg_num_pch * banks_per_pch;
-  return ch * banks_per_ch + pch * banks_per_pch + bg * cfg_num_banks + bank;
+  return ch * banks_per_ch + pch * banks_per_pch + rank * banks_per_rank + bg * cfg_num_banks
+         + bank;
+}
+
+/* Flat bank id -> (ch, pch, rank, bg, bank), bank innermost: im_trace_common.h's
+ * decompose_global_bank with the rank, which the runtimes sharing that header lack. */
+static inline void decompose_bank(int g, int *ch, int *pch, int *rank, int *bg, int *bank) {
+  if (g < 0)
+    g = 0;
+  *bank = g % cfg_num_banks; g /= cfg_num_banks;
+  *bg   = g % cfg_num_bg;    g /= cfg_num_bg;
+  *rank = g % cfg_num_ranks; g /= cfg_num_ranks;
+  *pch  = g % cfg_num_pch;   g /= cfg_num_pch;
+  *ch   = g;
+}
+
+/* One trace line. A ranked build writes the rank after the pseudochannel, the order of the
+ * HBM3_PIM_B device's levels, and an unranked one HBM3_PIM's seven coordinates. */
+static inline void emit_at(const char *op, int ch, int pch, int rank, int bg, int bank, int sa,
+                           int row, int col) {
+#ifdef PIM_ORG_RANKS
+  fprintf(trace_fp, "%s %d,%d,%d,%d,%d,%d,%d,%d\n", op, ch, pch, rank, bg, bank, sa, row, col);
+#else
+  (void)rank;
+  emit_trace(op, ch, pch, bg, bank, sa, row, col);
+#endif
 }
 
 /* Bank h of lane l's pair. A pair stays inside one bank group, since a group holds an
@@ -302,7 +333,7 @@ static inline int lane_bank(int lane, int h) {
  * cfg_num_channels, cfg_num_cols, and values_per_col at runtime. All of
  * those must be powers of two, which the _Static_assert after the constants enforces.
  *
- *   [ within-DQ | col | bank-within-BG | BG | pch | chan | linear_row ]
+ *   [ within-DQ | col | bank-within-BG | BG | rank | pch | chan | linear_row ]
  *
  * Sequential element indices first fill the within-DQ slot (vpc values),
  * then advance through cols, then through banks within a BG, then BGs,
@@ -322,7 +353,7 @@ static inline int lane_bank(int lane, int h) {
  *
  * The geometry changes only by editing the constants, which must stay powers of two. */
 static void map_element_interleaved(const tensor_info_t *t, int elem_idx,
-                                    int *ch, int *pch, int *bg, int *bank,
+                                    int *ch, int *pch, int *rank, int *bg, int *bank,
                                     int *sa, int *row, int *col) {
   uint64_t linear = t->layout_linear_base + (uint64_t)elem_idx;
 
@@ -330,6 +361,7 @@ static void map_element_interleaved(const tensor_info_t *t, int elem_idx,
   int log2_cols     = ilog2_pow2(cfg_num_cols);
   int log2_banks_bg = ilog2_pow2(cfg_num_banks);
   int log2_bg       = ilog2_pow2(cfg_num_bg);
+  int log2_rank     = ilog2_pow2(cfg_num_ranks);
   int log2_pch      = ilog2_pow2(cfg_num_pch);
   int log2_chan     = ilog2_pow2(cfg_num_channels);
 
@@ -344,6 +376,9 @@ static void map_element_interleaved(const tensor_info_t *t, int elem_idx,
 
   *bg = (int)(linear & ((1ULL << log2_bg) - 1));
   linear >>= log2_bg;
+
+  *rank = (int)(linear & ((1ULL << log2_rank) - 1));
+  linear >>= log2_rank;
 
   *pch = (int)(linear & ((1ULL << log2_pch) - 1));
   linear >>= log2_pch;
@@ -361,6 +396,7 @@ typedef struct {
   int elem_idx;
   int ch;
   int pch;
+  int rank;
   int bg;
   int bank;
   int sa;
@@ -410,7 +446,7 @@ static void place_in_lane_slab(tensor_info_t *t, pim_phys_loc_t *loc) {
     r = t->lane_row_count - 1;
   }
   int linear_row = t->lane_row_base + r;
-  decompose_global_bank(lane_bank(lane, h), &loc->ch, &loc->pch, &loc->bg, &loc->bank);
+  decompose_bank(lane_bank(lane, h), &loc->ch, &loc->pch, &loc->rank, &loc->bg, &loc->bank);
   loc->sa = linear_row / cfg_num_rows;
   loc->row = linear_row % cfg_num_rows;
   loc->col = (bslot % vpr) / vpc;
@@ -427,7 +463,7 @@ static int locate(tensor_info_t *t, uint64_t addr, pim_phys_loc_t *loc) {
     return 0;
   }
   loc->elem_idx = elem_idx;
-  map_element_interleaved(t, elem_idx, &loc->ch, &loc->pch, &loc->bg, &loc->bank,
+  map_element_interleaved(t, elem_idx, &loc->ch, &loc->pch, &loc->rank, &loc->bg, &loc->bank,
                           &loc->sa, &loc->row, &loc->col);
   if (t->lane_slot)
     place_in_lane_slab(t, loc);
@@ -443,36 +479,31 @@ static int locate(tensor_info_t *t, uint64_t addr, pim_phys_loc_t *loc) {
 static void emit_access(const tensor_info_t *t, const pim_phys_loc_t *loc, int is_write) {
   if (is_write) {
     if (t->role == PIM_ROLE_ACCUMULATOR) {
-      emit_trace("BW", loc->ch, loc->pch, loc->bg, loc->bank, loc->sa, loc->row, loc->col);
+      emit_at("BW", loc->ch, loc->pch, loc->rank, loc->bg, loc->bank, loc->sa, loc->row, loc->col);
       stats.bank_writes++;
     }
     return;
   }
   switch (t->role) {
   case PIM_ROLE_STREAMED:
-    emit_trace("BR", loc->ch, loc->pch, loc->bg, loc->bank, loc->sa, loc->row, loc->col);
+    emit_at("BR", loc->ch, loc->pch, loc->rank, loc->bg, loc->bank, loc->sa, loc->row, loc->col);
     stats.bank_reads++;
     break;
   case PIM_ROLE_OPERAND: {
     /* A bus write into the receiving PE's register file, so it is addressed at the replay
      * lane's bank rather than the element's home, as OptiPIM's codegen writes to
-     * global_bank_id + i (fimdram.cpp:63-76). A value of a multi-axis split is replicated
-     * only along the axes it misses, so only every (lanes / recv_lanes)-th lane gets it. */
-    int stride = t->recv_lanes > 0 ? cfg_num_lanes / t->recv_lanes : 1;
-    if (stride > 1 && (__pim_get_bank_id() % stride) != 0) {
-      stats.operand_repl_skips++;
-      break;
-    }
-    int dch, dpch, dbg, dbank;
+     * global_bank_id + i (fimdram.cpp:63-76). The lanes that load one word share its
+     * collapse key, so each distinct word costs one write per dispatch and pseudo-channel. */
+    int dch, dpch, drank, dbg, dbank;
     /* The pair half that holds the word, so W lands on the parity its key carries. */
-    decompose_global_bank(lane_bank(__pim_get_bank_id(), loc->bank & 1), &dch, &dpch,
-                          &dbg, &dbank);
-    emit_trace("W", dch, dpch, dbg, dbank, loc->sa, loc->row, loc->col);
+    decompose_bank(lane_bank(__pim_get_bank_id(), loc->bank & 1), &dch, &dpch, &drank,
+                   &dbg, &dbank);
+    emit_at("W", dch, dpch, drank, dbg, dbank, loc->sa, loc->row, loc->col);
     stats.writes++;
     break;
   }
   case PIM_ROLE_ACCUMULATOR:
-    emit_trace("R", loc->ch, loc->pch, loc->bg, loc->bank, loc->sa, loc->row, loc->col);
+    emit_at("R", loc->ch, loc->pch, loc->rank, loc->bg, loc->bank, loc->sa, loc->row, loc->col);
     stats.reads++;
     break;
   }
@@ -543,9 +574,9 @@ void pim_init(const char *trace_file) {
 
   fprintf(stderr, "[pim-runtime] Initialized. Trace: %s\n", trace_file);
   fprintf(stderr,
-          "[pim-runtime] HBM config: %d ch, %d pch, %d bg, %d banks/bg, "
+          "[pim-runtime] HBM config: %d ch, %d pch, %d ranks, %d bg, %d banks/bg, "
           "%d sa, %d rows, %d cols, %d-bit DQ\n",
-          cfg_num_channels, cfg_num_pch, cfg_num_bg, cfg_num_banks, cfg_num_sa,
+          cfg_num_channels, cfg_num_pch, cfg_num_ranks, cfg_num_bg, cfg_num_banks, cfg_num_sa,
           cfg_num_rows, cfg_num_cols, cfg_dq_bits);
 }
 
@@ -707,6 +738,7 @@ int pim_register_tensor(void *ptr, const int *dims, int ndims, int elem_size,
                      + ilog2_pow2(cfg_num_cols)
                      + ilog2_pow2(cfg_num_banks)
                      + ilog2_pow2(cfg_num_bg)
+                     + ilog2_pow2(cfg_num_ranks)
                      + ilog2_pow2(cfg_num_pch)
                      + ilog2_pow2(cfg_num_channels);
   uint64_t max_linear_row = end >> log2_below_row;
@@ -765,11 +797,6 @@ void pim_finalize(void) {
   fprintf(stderr,
           "[pim-runtime]   Lockstep collapse skips         : %" PRIu64 "\n",
           stats.lockstep_skips);
-  if (stats.operand_repl_skips)
-    fprintf(stderr,
-            "[pim-runtime]   Operand replication skips       : %" PRIu64
-            " (compiler said fewer banks receive it)\n",
-            stats.operand_repl_skips);
   fprintf(stderr, "[pim-runtime]   Lane-placed accesses            : %" PRIu64 "\n",
           stats.lane_placed);
   /* Slab occupancy per lane: how many values each lane placed in its own bank. Uneven
@@ -852,7 +879,7 @@ static void check_grf_a(uint64_t word) {
  * before this test, so a partitioned slab holds one slot per element and the key is the
  * placed address. */
 static int coalesced(const pim_phys_loc_t *loc, uint64_t *seen, int *n_seen) {
-  int gb = compute_global_bank(loc->ch, loc->pch, loc->bg, loc->bank);
+  int gb = compute_global_bank(loc->ch, loc->pch, loc->rank, loc->bg, loc->bank);
   uint64_t key = ((uint64_t)gb & 0xFFFFULL) |
                  (((uint64_t)loc->sa & 0xFFULL) << 16) |
                  (((uint64_t)loc->row & 0xFFFFFFULL) << 24) |
