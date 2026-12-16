@@ -267,17 +267,24 @@ static int storage_resolve_record(const int32_t *rec, const pim_launch_t *l, sto
       m.extent[j] = ok && ub > lb ? (ub - lb + step - 1) / step : 0;
     } else {
       int axis = t[PIM_ST_DIM];
-      m.extent[j] = axis >= 0 && axis < 3 ? l->grid[axis] : 0;
-      m.chbits[j] = t[PIM_ST_CHANNEL_BITS];
+      m.extent[j] = axis >= 0 && axis < 3 ? pim_pid_digit_extent(l->grid[axis], t) : 0;
+      m.chbits[j] = pim_pid_digit_channel_bits(t);
+      /* A digit holding part of the channel bits places by two terms, which only the AiM
+       * runtime reads. */
+      ok = ok && (!m.chbits[j] || m.chbits[j] == t[PIM_ST_CHANNEL_BITS]);
     }
     m.mult[j] = mult;
     /* A channel's instances number its slots, so the next term steps over one channel's. */
     int64_t per = m.extent[j] > 0 ? m.extent[j] : 1;
     mult *= (per + (1 << m.chbits[j]) - 1) >> m.chbits[j];
   }
-  /* Largest stride first, then each stride must clear everything the smaller ones reach. */
+  /* Largest stride first, then each stride must clear everything the smaller ones reach. Of
+   * equal strides the wider term first, since a term of extent 1 is always 0 and must not take
+   * the other's coordinate. */
   for (int a = 1; a < n; a++)
-    for (int b = a; b > 0 && m.stride[b] > m.stride[b - 1]; b--) {
+    for (int b = a; b > 0 && (m.stride[b] > m.stride[b - 1] ||
+                              (m.stride[b] == m.stride[b - 1] && m.extent[b] > m.extent[b - 1]));
+         b--) {
 #define SWAP(f) do { __typeof__(m.f[0]) x = m.f[b]; m.f[b] = m.f[b - 1]; m.f[b - 1] = x; } while (0)
       SWAP(stride); SWAP(extent); SWAP(mult); SWAP(tile); SWAP(bits); SWAP(chbits);
 #undef SWAP

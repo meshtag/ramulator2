@@ -49,6 +49,8 @@ typedef struct {
   int64_t base;
   int64_t stride[PIM_STORAGE_MAX_TERMS], extent[PIM_STORAGE_MAX_TERMS], mult[PIM_STORAGE_MAX_TERMS];
   int tile[PIM_STORAGE_MAX_TERMS], bits[PIM_STORAGE_MAX_TERMS], chbits[PIM_STORAGE_MAX_TERMS];
+  int channels_log2; /* the channel bits the x program id's terms state, 0 without them */
+  int chans_stated;  /* how many of them the terms hold, the rest a copy in each channel */
   const int32_t *img;
 } storage_map_t;
 static storage_map_t storage[MAX_TENSORS];
@@ -98,15 +100,22 @@ static int resolve(const int32_t *rec, storage_map_t *out) {
       m.extent[j] = ok && ub > lb ? (ub - lb + step - 1) / step : 0;
     } else {
       int axis = t[PIM_ST_DIM];
-      m.extent[j] = axis >= 0 && axis < 3 ? launch_grid[axis] : 0;
-      m.chbits[j] = t[PIM_ST_CHANNEL_BITS];
+      m.extent[j] = axis >= 0 && axis < 3 ? pim_pid_digit_extent(launch_grid[axis], t) : 0;
+      m.chbits[j] = pim_pid_digit_channel_bits(t);
+      m.chans_stated += m.chbits[j];
+      if (t[PIM_ST_CHANNEL_BITS])
+        m.channels_log2 = t[PIM_ST_CHANNEL_BITS];
     }
     m.mult[j] = mult;
     int64_t per = m.extent[j] > 0 ? m.extent[j] : 1;
     mult *= (per + ((int64_t)1 << m.chbits[j]) - 1) >> m.chbits[j];
   }
+  /* Largest stride first. Of equal strides the wider term first, since a term of extent 1 is
+   * always 0 and must not take the other's coordinate. */
   for (int a = 1; a < n; a++)
-    for (int b = a; b > 0 && m.stride[b] > m.stride[b - 1]; b--) {
+    for (int b = a; b > 0 && (m.stride[b] > m.stride[b - 1] ||
+                              (m.stride[b] == m.stride[b - 1] && m.extent[b] > m.extent[b - 1]));
+         b--) {
 #define SWAP(f) do { __typeof__(m.f[0]) x = m.f[b]; m.f[b] = m.f[b - 1]; m.f[b - 1] = x; } while (0)
       SWAP(stride); SWAP(extent); SWAP(mult); SWAP(tile); SWAP(bits); SWAP(chbits);
 #undef SWAP
@@ -155,15 +164,13 @@ static int map_slot(const storage_map_t *m, int64_t elem, int *lane, int64_t *sl
   return 1;
 }
 
-static int map_states(const storage_map_t *m, int lanes) {
-  for (int j = 0; j < m->n; j++) {
-    if (!lanes && m->chbits[j])
-      return 1;
-    if (lanes && m->tile[j] >= 0)
+/* Whether a map places values on lanes, rather than a copy in each. */
+static int map_states_lanes(const storage_map_t *m) {
+  for (int j = 0; j < m->n; j++)
+    if (m->tile[j] >= 0)
       for (int b = 0; b < m->bits[j]; b++)
         if (m->img[m->tile[j] * PIM_STORAGE_MAX_BITS * 2 + 2 * b])
           return 1;
-  }
   return 0;
 }
 
@@ -189,9 +196,8 @@ void pim_set_launch(const int64_t *args, int nargs, int gx, int gy, int gz) {
     int tid = rec[PIM_SW_ARG];
     if (tid < 0 || tid >= MAX_TENSORS || !resolve(rec, &storage[tid]))
       continue;
-    for (int j = 0; j < storage[tid].n; j++)
-      if (storage[tid].chbits[j])
-        channel_bits = storage[tid].chbits[j];
+    if (storage[tid].channels_log2)
+      channel_bits = storage[tid].channels_log2;
   }
   if ((1 << channel_bits) > AIM_CHANNELS) {
     fprintf(stderr, "[aim-runtime] ERROR: %d channels, the device has %d\n", 1 << channel_bits,
@@ -203,8 +209,8 @@ void pim_set_launch(const int64_t *args, int nargs, int gx, int gy, int gz) {
     aim_tensor_t *t = &tensors[i];
     if (t->role != ROLE_STREAMED || !storage[i].valid)
       continue;
-    int64_t units = (map_states(&storage[i], 1) ? AIM_BANKS : 1) *
-                    (map_states(&storage[i], 0) ? (1 << channel_bits) : 1);
+    int64_t units = (map_states_lanes(&storage[i]) ? AIM_BANKS : 1) *
+                    ((int64_t)1 << storage[i].chans_stated);
     int64_t share = (t->n + units - 1) / units;
     t->row_base = next_row;
     t->rows = (int)((share + AIM_ROW_VALUES - 1) / AIM_ROW_VALUES);
@@ -323,7 +329,7 @@ static void trace_access_range(uint64_t addr, uint64_t size, int is_write) {
         stats.off_map++;
         continue;
       }
-      if (map_states(&storage[ti], 1) && ulane != lane)
+      if (map_states_lanes(&storage[ti]) && ulane != lane)
         stats.lane_off++;
       int ch = cur_pid & ((1 << channel_bits) - 1);
       int row = t->row_base + (int)(slot / AIM_ROW_VALUES);
@@ -362,7 +368,7 @@ static void trace_access_range(uint64_t addr, uint64_t size, int is_write) {
       stats.off_map++;
       continue;
     }
-    if (map_states(&storage[ti], 1) && ulane != lane)
+    if (map_states_lanes(&storage[ti]) && ulane != lane)
       stats.lane_off++;
     int row = t->row_base + (int)(slot / AIM_ROW_VALUES);
     int64_t burst = (slot % AIM_ROW_VALUES) / AIM_BURST;

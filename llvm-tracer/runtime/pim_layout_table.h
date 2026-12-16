@@ -111,6 +111,28 @@ __attribute__((weak)) extern const int32_t __pim_lanes;
 /* A program id has no lower bound, so on the x program id that word gives the low bits that
  * pick the channel (im_channels), 0 for one channel. */
 #define PIM_ST_CHANNEL_BITS 7
+/* And a program id's term may be a digit of it, bits [shift, shift + width) as a division and
+ * a remainder by powers of two cut it: shift where a loop keeps its bound's first argument, width
+ * where its second, both -1 for the whole program id (and a width of -1 for the rest of it). */
+#define PIM_ST_PID_SHIFT 9
+#define PIM_ST_PID_WIDTH 10
+
+/* The values a program id term's digit takes over a grid of g along its axis. */
+static inline int64_t pim_pid_digit_extent(int64_t g, const int32_t *t) {
+  int s = t[PIM_ST_PID_SHIFT] > 0 ? t[PIM_ST_PID_SHIFT] : 0, w = t[PIM_ST_PID_WIDTH];
+  int64_t hi = (g + ((int64_t)1 << s) - 1) >> s;
+  return w >= 0 && ((int64_t)1 << w) < hi ? (int64_t)1 << w : hi;
+}
+
+/* Every x program id term states all the channel bits. A digit holds those of its bits that
+ * fall below them, its low ones, and they sit at its shift in the channel number. */
+static inline int pim_pid_digit_channel_bits(const int32_t *t) {
+  int c = t[PIM_ST_CHANNEL_BITS], s = t[PIM_ST_PID_SHIFT] > 0 ? t[PIM_ST_PID_SHIFT] : 0;
+  int w = t[PIM_ST_PID_WIDTH];
+  if (c <= s)
+    return 0;
+  return w >= 0 && w < c - s ? w : c - s;
+}
 __attribute__((weak)) extern const int32_t __pim_storage_table[PIM_STORAGE_REC_WORDS];
 __attribute__((weak)) extern const int32_t __pim_storage_count;
 __attribute__((weak)) extern const int32_t __pim_storage_rec_words;
