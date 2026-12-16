@@ -108,6 +108,9 @@ __attribute__((weak)) extern const int32_t __pim_lanes;
 #define PIM_ST_LB 7
 #define PIM_ST_UB 8
 #define PIM_ST_STEP 12
+/* A program id has no lower bound, so on the x program id that word gives the low bits that
+ * pick the channel (im_channels), 0 for one channel. */
+#define PIM_ST_CHANNEL_BITS 7
 __attribute__((weak)) extern const int32_t __pim_storage_table[PIM_STORAGE_REC_WORDS];
 __attribute__((weak)) extern const int32_t __pim_storage_count;
 __attribute__((weak)) extern const int32_t __pim_storage_rec_words;

@@ -207,8 +207,19 @@ typedef struct {
   int64_t stride[PIM_STORAGE_MAX_TERMS], extent[PIM_STORAGE_MAX_TERMS];
   int64_t mult[PIM_STORAGE_MAX_TERMS];
   int tile[PIM_STORAGE_MAX_TERMS], bits[PIM_STORAGE_MAX_TERMS];
+  int chbits[PIM_STORAGE_MAX_TERMS]; /* low coordinate bits that pick the channel */
   const int32_t *img;
 } storage_map_t;
+/* The low bits of the x program id that pick an instance's channel, as the storage maps state
+ * them (im_channels), 0 for one channel. With channels, each channel's lines are kept apart and
+ * written round-robin at the end, since the simulator issues the trace in order and real
+ * channels take commands at once. */
+static int g_channel_bits = 0;
+static FILE *g_channel_fp[32];
+#define PIM_MAX_CHANNEL_BITS 4 /* the simulated HBM-PIM machine has 16 channels */
+static inline int exec_channel(void) {
+  return g_channel_bits ? (int)(__pim_get_program_id() & ((1 << g_channel_bits) - 1)) : 0;
+}
 static storage_map_t storage[MAX_TENSORS];
 #define PIM_MAX_LAUNCH_ARGS 32
 typedef struct {
@@ -257,15 +268,18 @@ static int storage_resolve_record(const int32_t *rec, const pim_launch_t *l, sto
     } else {
       int axis = t[PIM_ST_DIM];
       m.extent[j] = axis >= 0 && axis < 3 ? l->grid[axis] : 0;
+      m.chbits[j] = t[PIM_ST_CHANNEL_BITS];
     }
     m.mult[j] = mult;
-    mult *= m.extent[j] > 0 ? m.extent[j] : 1;
+    /* A channel's instances number its slots, so the next term steps over one channel's. */
+    int64_t per = m.extent[j] > 0 ? m.extent[j] : 1;
+    mult *= (per + (1 << m.chbits[j]) - 1) >> m.chbits[j];
   }
   /* Largest stride first, then each stride must clear everything the smaller ones reach. */
   for (int a = 1; a < n; a++)
     for (int b = a; b > 0 && m.stride[b] > m.stride[b - 1]; b--) {
 #define SWAP(f) do { __typeof__(m.f[0]) x = m.f[b]; m.f[b] = m.f[b - 1]; m.f[b - 1] = x; } while (0)
-      SWAP(stride); SWAP(extent); SWAP(mult); SWAP(tile); SWAP(bits);
+      SWAP(stride); SWAP(extent); SWAP(mult); SWAP(tile); SWAP(bits); SWAP(chbits);
 #undef SWAP
     }
   for (int a = 0; a < n && ok; a++) {
@@ -284,10 +298,13 @@ static int storage_resolve_record(const int32_t *rec, const pim_launch_t *l, sto
   return 1;
 }
 
+static void close_channels(void);
+
 /* Resolves every record of the kernel's storage table against its launch. A record that does
  * not resolve leaves its tensor on first-touch numbering and says so. */
 static void storage_resolve(void) {
   memset(storage, 0, sizeof storage);
+  close_channels();
   int count = (int)__pim_storage_count;
   if (count <= 0)
     return;
@@ -308,13 +325,39 @@ static void storage_resolve(void) {
     if (rec[PIM_SW_NUM_TERMS] >= 0 && !storage_resolve_record(rec, &launch, &storage[tid]))
       fprintf(stderr, "[pim-runtime] WARN tensor %d: its storage map does not resolve at this "
                       "launch; slots stay in first-touch order.\n", tid);
+    for (int j = 0; j < storage[tid].n; j++) {
+      int cb = storage[tid].chbits[j];
+      if (!cb)
+        continue;
+      if ((g_channel_bits && cb != g_channel_bits) || cb > PIM_MAX_CHANNEL_BITS) {
+        fprintf(stderr, "[pim-runtime] ERROR: the kernel states %d channels on tensor %d, which "
+                        "this runtime cannot place (another tensor states %d, the machine has "
+                        "%d)\n", 1 << cb, tid, 1 << g_channel_bits, 1 << PIM_MAX_CHANNEL_BITS);
+        exit(1);
+      }
+      g_channel_bits = cb;
+    }
   }
+  for (int c = 0; g_channel_bits && c < (1 << g_channel_bits); c++)
+    if (!g_channel_fp[c] && !(g_channel_fp[c] = tmpfile())) {
+      fprintf(stderr, "[pim-runtime] ERROR: no scratch file for channel %d\n", c);
+      exit(1);
+    }
 }
 
-/* The lane and slot map `m` states for element `elem`, 0 when it is off the map. */
-static int map_slot(const storage_map_t *m, int64_t elem, int *lane, int64_t *slot) {
+/* The lane and slot map `m` states for element `elem`, 0 when it is off the map. `chan`, when
+ * given, receives the channel its program id picks. */
+static int map_states_channels(const storage_map_t *m) {
+  for (int j = 0; j < m->n; j++)
+    if (m->chbits[j])
+      return 1;
+  return 0;
+}
+
+static int map_slot_in(const storage_map_t *m, int64_t elem, int *lane, int64_t *slot,
+                       int *chan) {
   int64_t e = elem - m->base, reg = 0, it = 0;
-  int ln = 0;
+  int ln = 0, ch = 0;
   if (e < 0)
     return 0;
   for (int j = 0; j < m->n; j++) {
@@ -323,7 +366,8 @@ static int map_slot(const storage_map_t *m, int64_t elem, int *lane, int64_t *sl
       return 0;
     e -= c * m->stride[j];
     if (m->tile[j] < 0) {
-      it += c * m->mult[j];
+      ch |= (int)(c & ((1 << m->chbits[j]) - 1));
+      it += (c >> m->chbits[j]) * m->mult[j];
       continue;
     }
     const int32_t *img = m->img + m->tile[j] * PIM_STORAGE_MAX_BITS * 2;
@@ -337,6 +381,17 @@ static int map_slot(const storage_map_t *m, int64_t elem, int *lane, int64_t *sl
     return 0;
   *lane = ln;
   *slot = reg + it;
+  if (chan)
+    *chan = ch;
+  return 1;
+}
+
+/* The lane a map states, as the unit (channel times lanes plus lane) when it states channels. */
+static int map_slot(const storage_map_t *m, int64_t elem, int *lane, int64_t *slot) {
+  int ch = 0;
+  if (!map_slot_in(m, elem, lane, slot, &ch))
+    return 0;
+  *lane += ch * cfg_num_lanes;
   return 1;
 }
 
@@ -492,12 +547,47 @@ static inline void decompose_bank(int g, int *ch, int *pch, int *rank, int *bg, 
  * HBM3_PIM_B device's levels, and an unranked one HBM3_PIM's seven coordinates. */
 static inline void emit_at(const char *op, int ch, int pch, int rank, int bg, int bank, int sa,
                            int row, int col) {
+  /* With channels, an instance's line goes to its channel, kept apart until the end. */
+  FILE *saved = trace_fp;
+  if (g_channel_bits) {
+    ch += exec_channel();
+    trace_fp = g_channel_fp[exec_channel()];
+  }
 #ifdef PIM_ORG_RANKS
   fprintf(trace_fp, "%s %d,%d,%d,%d,%d,%d,%d,%d\n", op, ch, pch, rank, bg, bank, sa, row, col);
 #else
   (void)rank;
   emit_trace(op, ch, pch, bg, bank, sa, row, col);
 #endif
+  trace_fp = saved;
+}
+
+/* The channels' lines into the trace, one from each in turn, each channel's in its own order. */
+static void merge_channels(void) {
+  int n = 1 << g_channel_bits, live = n, done[32] = {0};
+  char line[256];
+  for (int c = 0; c < n; c++)
+    rewind(g_channel_fp[c]);
+  while (live)
+    for (int c = 0; c < n; c++) {
+      if (done[c])
+        continue;
+      if (fgets(line, sizeof line, g_channel_fp[c]))
+        fputs(line, trace_fp);
+      else {
+        done[c] = 1;
+        live--;
+      }
+    }
+}
+
+static void close_channels(void) {
+  for (int c = 0; c < 32; c++)
+    if (g_channel_fp[c]) {
+      fclose(g_channel_fp[c]);
+      g_channel_fp[c] = NULL;
+    }
+  g_channel_bits = 0;
 }
 
 /* Bank h of lane l's pair. A pair stays inside one bank group, since a group holds an
@@ -614,8 +704,10 @@ static void place_in_lane_slab(tensor_info_t *t, pim_phys_loc_t *loc) {
     return;
   }
   /* Every lane loads a replicated tensor in the same order, so one numbering serves
-   * all copies: key on lane 0 and the map stays the size of the tensor, not 16x. */
-  int key_lane = (t->recv_lanes > 0) ? 0 : lane;
+   * all copies: key on lane 0 and the map stays the size of the tensor, not 16x. Each
+   * channel holds its own copies and numbers them apart. */
+  int chan = exec_channel();
+  int key_lane = chan * cfg_num_lanes + ((t->recv_lanes > 0) ? 0 : lane);
   int inserted = 0;
   int32_t slot = slot_map_get_or_put(t->lane_slot, key_lane, loc->elem_idx,
                                      t->lane_ord[key_lane], &inserted);
@@ -631,13 +723,17 @@ static void place_in_lane_slab(tensor_info_t *t, pim_phys_loc_t *loc) {
    * to count the values where the two would part. */
   int tid = (int)(t - tensors), first = slot;
   if (storage[tid].valid) {
-    int clane;
+    int clane, cchan;
     int64_t cslot;
-    if (map_slot(&storage[tid], loc->elem_idx, &clane, &cslot) && cslot <= INT32_MAX) {
+    if (map_slot_in(&storage[tid], loc->elem_idx, &clane, &cslot, &cchan) &&
+        cslot <= INT32_MAX) {
       if (inserted) {
+        /* A map with no channel bits leaves a copy in every channel, as one with no lane bits
+         * does in every lane. */
         stats.storage_compared++;
         stats.storage_slot_differs += cslot != slot;
-        stats.storage_lane_differs += t->recv_lanes == 0 && clane != lane;
+        stats.storage_lane_differs += (t->recv_lanes == 0 && clane != lane) ||
+                                      (map_states_channels(&storage[tid]) && cchan != chan);
       }
       slot = (int32_t)cslot;
       stats.storage_placed++;
@@ -694,10 +790,11 @@ static uint64_t word_key(int lane, int h, int r, int col) {
 }
 
 static void emit_word(FILE *fp, const char *op, const tensor_info_t *t, uint64_t key) {
-  int lane = (int)(key >> 48), h = (int)(key >> 47 & 1);
+  int unit = (int)(key >> 48), h = (int)(key >> 47 & 1);
   int r = (int)(key >> 16 & 0x7fffffff), col = (int)(key & 0xffff);
   int ch, pch, rank, bg, bank, row = t->lane_row_base + r;
-  decompose_bank(lane_bank(lane, h), &ch, &pch, &rank, &bg, &bank);
+  decompose_bank(lane_bank(unit % cfg_num_lanes, h), &ch, &pch, &rank, &bg, &bank);
+  ch += unit / cfg_num_lanes; /* a unit past the first channel's lanes is in a later channel */
   fprintf(fp, "%s %d,%d,%d,%d,%d,%d,%d,%d\n", op, ch, pch, rank, bg, bank, row / cfg_num_rows,
           row % cfg_num_rows, col);
 }
@@ -726,7 +823,6 @@ int pim_convert_incoming(const char *path) {
     fprintf(stderr, "[pim-runtime] ERROR: cannot open %s\n", path);
     return -1;
   }
-  int lanes = (int)__pim_lanes;
   for (int tid = 0; tid < num_tensors; tid++) {
     if (!incoming[tid].set)
       continue;
@@ -767,7 +863,9 @@ int pim_convert_incoming(const char *path) {
       free(src);
       continue;
     }
-    size_t cap = (size_t)t->num_elements * (to_all ? (size_t)lanes : 1);
+    size_t copies = (to_all ? (size_t)__pim_lanes : 1) *
+                    (map_states_channels(to) ? 1 : (size_t)1 << g_channel_bits);
+    size_t cap = (size_t)t->num_elements * copies;
     uint64_t *src = (uint64_t *)malloc(cap * sizeof *src),
              *dst = (uint64_t *)malloc(cap * sizeof *dst),
              *keep = (uint64_t *)malloc(cap * sizeof *keep);
@@ -790,8 +888,17 @@ int pim_convert_incoming(const char *path) {
         overflow++;
         continue;
       }
-      for (int l = to_all ? 0 : lb; l < (to_all ? lanes : lb + 1); l++) {
-        int from_lane = from_all ? l : la;
+      /* A map without lane bits holds a copy in every lane, one without channel bits a copy in
+       * every channel, so a copy of the old map sits wherever the new one needs the value. */
+      int nl = (int)__pim_lanes, nc = 1 << g_channel_bits;
+      int lb_l = lb % cfg_num_lanes, lb_c = lb / cfg_num_lanes;
+      int to_lanes = !to_all, to_chans = map_states_channels(to) || nc == 1;
+      int from_chans = map_states_channels(&from) || nc == 1;
+      for (int u = 0; u < (to_lanes ? 1 : nl) * (to_chans ? 1 : nc); u++) {
+        int l = (to_chans ? lb_c : u / (to_lanes ? 1 : nl)) * cfg_num_lanes +
+                (to_lanes ? lb_l : u % nl);
+        int from_lane = (from_chans ? la / cfg_num_lanes : l / cfg_num_lanes) * cfg_num_lanes +
+                        (from_all ? l % cfg_num_lanes : la % cfg_num_lanes);
         if (from_lane == l && sa == sb) {
           keep[nk++] = word_key(l, hb, rb, cb);
           stayed++;
@@ -930,6 +1037,7 @@ void pim_init(const char *trace_file) {
   }
   memset(&stats, 0, sizeof stats);
   memset(storage, 0, sizeof storage);
+  close_channels();
   launch.nargs = -1;
   memset(&warned, 0, sizeof warned);
   g_ord_lane = -1;
@@ -1161,9 +1269,12 @@ void pim_finalize(void) {
   finalized = 1;
 
   if (trace_fp) {
+    if (g_channel_bits)
+      merge_channels();
     fclose(trace_fp);
     trace_fp = NULL;
   }
+  close_channels();
   if (placement_fp)
     fflush(placement_fp);
 
