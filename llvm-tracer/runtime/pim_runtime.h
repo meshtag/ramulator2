@@ -42,6 +42,15 @@ int pim_register_tensor(void *ptr, const int *dims, int ndims, int elem_size,
  * The kernel's storage maps resolve against it. Call after registering the tensors. */
 void pim_set_launch(const int64_t *args, int nargs, int gx, int gy, int gz);
 
+/* Tensor `tid` arrives in another kernel's layout: that kernel's storage record for it
+ * (PIM_STORAGE_REC_WORDS words) and its launch. Call after pim_set_launch. */
+void pim_set_incoming(int tid, const int32_t *rec, const int64_t *args, int nargs, int gx,
+                      int gy, int gz);
+
+/* Moves every incoming tensor into this kernel's layout through the host and writes the
+ * reads and writes to the trace at `path`. Call before the kernel runs. 0 on success. */
+int pim_convert_incoming(const char *path);
+
 /* Set the current computation phase */
 void pim_set_phase(pim_phase_t phase);
 

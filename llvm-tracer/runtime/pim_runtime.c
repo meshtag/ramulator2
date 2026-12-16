@@ -211,25 +211,81 @@ typedef struct {
 } storage_map_t;
 static storage_map_t storage[MAX_TENSORS];
 #define PIM_MAX_LAUNCH_ARGS 32
-static int64_t launch_args[PIM_MAX_LAUNCH_ARGS];
-static int launch_nargs = -1, launch_grid[3];
+typedef struct {
+  int64_t args[PIM_MAX_LAUNCH_ARGS];
+  int nargs, grid[3];
+} pim_launch_t;
+static pim_launch_t launch = {.nargs = -1};
 
 /* A factor times up to three launch arguments. */
-static int storage_sym(const int32_t *w, int64_t *out) {
+static int storage_sym(const int32_t *w, const pim_launch_t *l, int64_t *out) {
   int64_t v = w[0];
   for (int i = 1; i <= 3; i++) {
     if (w[i] < 0)
       continue;
-    if (w[i] >= launch_nargs)
+    if (w[i] >= l->nargs)
       return 0;
-    v *= launch_args[w[i]];
+    v *= l->args[w[i]];
   }
   *out = v;
   return 1;
 }
 
-/* Resolves every record of the kernel's storage table. A record whose terms overlap, so the
- * strides cannot split an offset, leaves its tensor on first-touch numbering and says so. */
+/* One storage record resolved against a launch, 0 when it states no map or its terms overlap,
+ * so the strides cannot split an offset. */
+static int storage_resolve_record(const int32_t *rec, const pim_launch_t *l, storage_map_t *out) {
+  int n = rec[PIM_SW_NUM_TERMS];
+  if (n < 0 || n > PIM_STORAGE_MAX_TERMS)
+    return 0;
+  storage_map_t m = {0};
+  int64_t mult = (int64_t)1 << rec[PIM_SW_REG_BITS];
+  int ok = 1, tiles = 0;
+  for (int j = 0; j < n && ok; j++) {
+    const int32_t *t = rec + PIM_STORAGE_HEAD_WORDS + j * PIM_STORAGE_TERM_WORDS;
+    ok = storage_sym(t + PIM_ST_STRIDE, l, &m.stride[j]) && m.stride[j] > 0;
+    m.tile[j] = -1;
+    if (t[PIM_ST_KIND] == 0) {
+      m.extent[j] = t[PIM_ST_EXTENT];
+      m.bits[j] = ilog2_pow2(t[PIM_ST_EXTENT]);
+      m.tile[j] = tiles++;
+      continue;
+    }
+    if (t[PIM_ST_KIND] == 1) {
+      int64_t ub, lb = t[PIM_ST_LB], step = t[PIM_ST_STEP];
+      ok = ok && storage_sym(t + PIM_ST_UB, l, &ub) && step > 0;
+      m.extent[j] = ok && ub > lb ? (ub - lb + step - 1) / step : 0;
+    } else {
+      int axis = t[PIM_ST_DIM];
+      m.extent[j] = axis >= 0 && axis < 3 ? l->grid[axis] : 0;
+    }
+    m.mult[j] = mult;
+    mult *= m.extent[j] > 0 ? m.extent[j] : 1;
+  }
+  /* Largest stride first, then each stride must clear everything the smaller ones reach. */
+  for (int a = 1; a < n; a++)
+    for (int b = a; b > 0 && m.stride[b] > m.stride[b - 1]; b--) {
+#define SWAP(f) do { __typeof__(m.f[0]) x = m.f[b]; m.f[b] = m.f[b - 1]; m.f[b - 1] = x; } while (0)
+      SWAP(stride); SWAP(extent); SWAP(mult); SWAP(tile); SWAP(bits);
+#undef SWAP
+    }
+  for (int a = 0; a < n && ok; a++) {
+    int64_t reach = 0;
+    for (int b = a + 1; b < n; b++)
+      reach += (m.extent[b] > 0 ? m.extent[b] - 1 : 0) * m.stride[b];
+    ok = m.stride[a] > reach;
+  }
+  if (!ok)
+    return 0;
+  m.valid = 1;
+  m.n = n;
+  m.base = rec[PIM_SW_BASE];
+  m.img = rec + PIM_STORAGE_HEAD_WORDS + PIM_STORAGE_MAX_TERMS * PIM_STORAGE_TERM_WORDS;
+  *out = m;
+  return 1;
+}
+
+/* Resolves every record of the kernel's storage table against its launch. A record that does
+ * not resolve leaves its tensor on first-touch numbering and says so. */
 static void storage_resolve(void) {
   memset(storage, 0, sizeof storage);
   int count = (int)__pim_storage_count;
@@ -242,68 +298,21 @@ static void storage_resolve(void) {
   }
   for (int r = 0; r < count; r++) {
     const int32_t *rec = __pim_storage_table + (size_t)r * PIM_STORAGE_REC_WORDS;
-    int tid = rec[PIM_SW_ARG], n = rec[PIM_SW_NUM_TERMS];
+    int tid = rec[PIM_SW_ARG];
     if (tid < 0 || tid >= MAX_TENSORS)
       continue;
     if (rec[PIM_SW_FLAGS])
       fprintf(stderr, "[pim-runtime] WARN tensor %d: the compiler flags its storage map (%s%s)"
                       "\n", tid, rec[PIM_SW_FLAGS] & 1 ? "accesses disagree " : "",
               rec[PIM_SW_FLAGS] & 2 ? "an access outside the model" : "");
-    if (n < 0)
-      continue;
-    storage_map_t m = {0};
-    int64_t mult = (int64_t)1 << rec[PIM_SW_REG_BITS];
-    int ok = 1, tiles = 0;
-    for (int j = 0; j < n && ok; j++) {
-      const int32_t *t = rec + PIM_STORAGE_HEAD_WORDS + j * PIM_STORAGE_TERM_WORDS;
-      ok = storage_sym(t + PIM_ST_STRIDE, &m.stride[j]) && m.stride[j] > 0;
-      m.tile[j] = -1;
-      if (t[PIM_ST_KIND] == 0) {
-        m.extent[j] = t[PIM_ST_EXTENT];
-        m.bits[j] = ilog2_pow2(t[PIM_ST_EXTENT]);
-        m.tile[j] = tiles++;
-        continue;
-      }
-      if (t[PIM_ST_KIND] == 1) {
-        int64_t ub, lb = t[PIM_ST_LB], step = t[PIM_ST_STEP];
-        ok = ok && storage_sym(t + PIM_ST_UB, &ub) && step > 0;
-        m.extent[j] = ok && ub > lb ? (ub - lb + step - 1) / step : 0;
-      } else {
-        int axis = t[PIM_ST_DIM];
-        m.extent[j] = axis >= 0 && axis < 3 ? launch_grid[axis] : 0;
-      }
-      m.mult[j] = mult;
-      mult *= m.extent[j] > 0 ? m.extent[j] : 1;
-    }
-    /* Largest stride first, then each stride must clear everything the smaller ones reach. */
-    for (int a = 1; a < n; a++)
-      for (int b = a; b > 0 && m.stride[b] > m.stride[b - 1]; b--) {
-#define SWAP(f) do { __typeof__(m.f[0]) x = m.f[b]; m.f[b] = m.f[b - 1]; m.f[b - 1] = x; } while (0)
-        SWAP(stride); SWAP(extent); SWAP(mult); SWAP(tile); SWAP(bits);
-#undef SWAP
-      }
-    for (int a = 0; a < n && ok; a++) {
-      int64_t reach = 0;
-      for (int b = a + 1; b < n; b++)
-        reach += (m.extent[b] > 0 ? m.extent[b] - 1 : 0) * m.stride[b];
-      ok = m.stride[a] > reach;
-    }
-    if (!ok) {
+    if (rec[PIM_SW_NUM_TERMS] >= 0 && !storage_resolve_record(rec, &launch, &storage[tid]))
       fprintf(stderr, "[pim-runtime] WARN tensor %d: its storage map does not resolve at this "
                       "launch; slots stay in first-touch order.\n", tid);
-      continue;
-    }
-    m.valid = 1;
-    m.n = n;
-    m.base = rec[PIM_SW_BASE];
-    m.img = rec + PIM_STORAGE_HEAD_WORDS + PIM_STORAGE_MAX_TERMS * PIM_STORAGE_TERM_WORDS;
-    storage[tid] = m;
   }
 }
 
-/* The lane and slot the compiler states for element `elem`, 0 when it is off the map. */
-static int storage_slot(int tid, int64_t elem, int *lane, int64_t *slot) {
-  const storage_map_t *m = &storage[tid];
+/* The lane and slot map `m` states for element `elem`, 0 when it is off the map. */
+static int map_slot(const storage_map_t *m, int64_t elem, int *lane, int64_t *slot) {
   int64_t e = elem - m->base, reg = 0, it = 0;
   int ln = 0;
   if (e < 0)
@@ -331,16 +340,36 @@ static int storage_slot(int tid, int64_t elem, int *lane, int64_t *slot) {
   return 1;
 }
 
+static void set_launch(pim_launch_t *l, const int64_t *args, int nargs, int gx, int gy, int gz) {
+  l->nargs = nargs < PIM_MAX_LAUNCH_ARGS ? nargs : PIM_MAX_LAUNCH_ARGS;
+  for (int i = 0; i < l->nargs; i++)
+    l->args[i] = args[i];
+  l->grid[0] = gx;
+  l->grid[1] = gy;
+  l->grid[2] = gz;
+}
+
 /* The launch the harness replays: the kernel's arguments in order, a pointer as 0, and the
  * grid. Storage maps resolve against it. */
 void pim_set_launch(const int64_t *args, int nargs, int gx, int gy, int gz) {
-  launch_nargs = nargs < PIM_MAX_LAUNCH_ARGS ? nargs : PIM_MAX_LAUNCH_ARGS;
-  for (int i = 0; i < launch_nargs; i++)
-    launch_args[i] = args[i];
-  launch_grid[0] = gx;
-  launch_grid[1] = gy;
-  launch_grid[2] = gz;
+  set_launch(&launch, args, nargs, gx, gy, gz);
   storage_resolve();
+}
+
+/* The layout a tensor arrives in: the storage record and launch of the kernel that wrote it. */
+static struct {
+  int set;
+  int32_t rec[PIM_STORAGE_REC_WORDS];
+  pim_launch_t launch;
+} incoming[MAX_TENSORS];
+
+void pim_set_incoming(int tid, const int32_t *rec, const int64_t *args, int nargs, int gx,
+                      int gy, int gz) {
+  if (tid < 0 || tid >= MAX_TENSORS)
+    return;
+  incoming[tid].set = 1;
+  memcpy(incoming[tid].rec, rec, sizeof incoming[tid].rec);
+  set_launch(&incoming[tid].launch, args, nargs, gx, gy, gz);
 }
 
 /* Lockstep collapse. The host replays each kernel once per bank, so one SIMD
@@ -556,6 +585,22 @@ typedef struct {
   int col;
 } pim_phys_loc_t;
 
+/* Where slot `slot` of a lane sits in tensor t's slab: the pair half, the slab row, the column
+ * and the value's place in its column word. The halves of a pair take turns in blocks of words
+ * at matching (row, col). This is the runtime's convention, not a compiler statement, and the
+ * block size moves cycles. */
+static void slab_word(const tensor_info_t *t, int64_t slot, int *h, int *r, int *col,
+                      int *off) {
+  int vpc = t->values_per_col, vpr = t->values_per_row;
+  int64_t w = slot / vpc;
+  int64_t bw = (w / (2 * PIM_PAIR_BLOCK_WORDS)) * PIM_PAIR_BLOCK_WORDS + w % PIM_PAIR_BLOCK_WORDS;
+  int64_t bslot = bw * vpc + slot % vpc;
+  *h = (int)((w / PIM_PAIR_BLOCK_WORDS) % 2);
+  *r = (int)(bslot / vpr);
+  *col = (int)((bslot % vpr) / vpc);
+  *off = (int)(bslot % vpc);
+}
+
 /* Lane l may touch only its own pair of banks. The element goes in the next slot of the
  * executing lane's slab (OptiPIM's alloc_col++ made explicit), and the slot is remembered
  * so a re-read lands on the same address. A replicated tensor is whole in every lane's
@@ -588,7 +633,7 @@ static void place_in_lane_slab(tensor_info_t *t, pim_phys_loc_t *loc) {
   if (storage[tid].valid) {
     int clane;
     int64_t cslot;
-    if (storage_slot(tid, loc->elem_idx, &clane, &cslot) && cslot <= INT32_MAX) {
+    if (map_slot(&storage[tid], loc->elem_idx, &clane, &cslot) && cslot <= INT32_MAX) {
       if (inserted) {
         stats.storage_compared++;
         stats.storage_slot_differs += cslot != slot;
@@ -600,15 +645,8 @@ static void place_in_lane_slab(tensor_info_t *t, pim_phys_loc_t *loc) {
       stats.storage_off_map++;
     }
   }
-  int vpc = t->values_per_col;
-  int vpr = t->values_per_row;
-  /* The halves of a pair take turns in blocks of words at matching (row, col). This is
-   * the runtime's convention, not a compiler statement, and the block size moves cycles. */
-  int w = slot / vpc;
-  int h = (w / PIM_PAIR_BLOCK_WORDS) % 2;
-  int bw = (w / (2 * PIM_PAIR_BLOCK_WORDS)) * PIM_PAIR_BLOCK_WORDS + w % PIM_PAIR_BLOCK_WORDS;
-  int bslot = bw * vpc + slot % vpc;
-  int r = bslot / vpr;
+  int h, r, col, off;
+  slab_word(t, slot, &h, &r, &col, &off);
   if (r >= t->lane_row_count) {
     if (!warned.slab_overflow++)
       fprintf(stderr, "[pim-runtime] WARN tensor lane %d overflowed its %d-row slab; "
@@ -619,11 +657,174 @@ static void place_in_lane_slab(tensor_info_t *t, pim_phys_loc_t *loc) {
   decompose_bank(lane_bank(lane, h), &loc->ch, &loc->pch, &loc->rank, &loc->bg, &loc->bank);
   loc->sa = linear_row / cfg_num_rows;
   loc->row = linear_row % cfg_num_rows;
-  loc->col = (bslot % vpr) / vpc;
+  loc->col = col;
   stats.lane_placed++;
   if (placement_fp && inserted)
     fprintf(placement_fp, "%d %d %d %d %d %d %d %d %d %d\n", tid, lane, key_lane,
-            loc->elem_idx, first, h, r, loc->col, bslot % vpc, slot);
+            loc->elem_idx, first, h, r, loc->col, off, slot);
+}
+
+/* ================================================================
+ *  A tensor moved from one kernel's layout to the next one's
+ * ================================================================ */
+
+static int cmp_u64(const void *a, const void *b) {
+  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return (x > y) - (x < y);
+}
+
+static size_t sort_unique(uint64_t *k, size_t n) {
+  if (!n)
+    return 0;
+  qsort(k, n, sizeof *k, cmp_u64);
+  size_t m = 1;
+  for (size_t i = 1; i < n; i++)
+    if (k[i] != k[m - 1])
+      k[m++] = k[i];
+  return m;
+}
+
+static int has_key(const uint64_t *k, size_t n, uint64_t key) {
+  return n && bsearch(&key, k, n, sizeof *k, cmp_u64) != NULL;
+}
+
+/* A column word of a tensor's slab: lane, pair half, slab row and column. */
+static uint64_t word_key(int lane, int h, int r, int col) {
+  return (uint64_t)lane << 48 | (uint64_t)h << 47 | (uint64_t)r << 16 | (uint64_t)col;
+}
+
+static void emit_word(FILE *fp, const char *op, const tensor_info_t *t, uint64_t key) {
+  int lane = (int)(key >> 48), h = (int)(key >> 47 & 1);
+  int r = (int)(key >> 16 & 0x7fffffff), col = (int)(key & 0xffff);
+  int ch, pch, rank, bg, bank, row = t->lane_row_base + r;
+  decompose_bank(lane_bank(lane, h), &ch, &pch, &rank, &bg, &bank);
+  fprintf(fp, "%s %d,%d,%d,%d,%d,%d,%d,%d\n", op, ch, pch, rank, bg, bank, row / cfg_num_rows,
+          row % cfg_num_rows, col);
+}
+
+/* A map with no lane bits leaves every value in every lane. */
+static int map_states_lanes(const storage_map_t *m) {
+  for (int j = 0; j < m->n; j++)
+    if (m->tile[j] >= 0)
+      for (int b = 0; b < m->bits[j]; b++)
+        if (m->img[m->tile[j] * PIM_STORAGE_MAX_BITS * 2 + 2 * b])
+          return 1;
+  return 0;
+}
+
+/* Moves each tensor that arrives in another kernel's layout (pim_set_incoming) into this
+ * kernel's, before the kernel runs. Both maps address this kernel's slab, the one allocation
+ * the two kernels share. A value whose lane and slot agree stays. Any other value goes through
+ * the host: R of its column word under the old map, then W of its word under the new, each
+ * word once, all reads before any write, and an R first of a new word that also keeps values,
+ * so that the host writes it whole. A map with no lane bits holds a copy in every lane. An
+ * operand reaches the PEs through this kernel's own W, so the host only reads it out, every
+ * word once. The move goes to its own trace. 0 on success. */
+int pim_convert_incoming(const char *path) {
+  FILE *fp = fopen(path, "w");
+  if (!fp) {
+    fprintf(stderr, "[pim-runtime] ERROR: cannot open %s\n", path);
+    return -1;
+  }
+  int lanes = (int)__pim_lanes;
+  for (int tid = 0; tid < num_tensors; tid++) {
+    if (!incoming[tid].set)
+      continue;
+    tensor_info_t *t = &tensors[tid];
+    storage_map_t from;
+    if (!storage_resolve_record(incoming[tid].rec, &incoming[tid].launch, &from) ||
+        !storage[tid].valid || t->lane_row_base < 0) {
+      fprintf(stderr, "[pim-runtime] WARN tensor %d: no stated map on one side or no slab, so "
+                      "nothing moved.\n", tid);
+      continue;
+    }
+    const storage_map_t *to = &storage[tid];
+    int from_all = !map_states_lanes(&from), to_all = !map_states_lanes(to);
+    if (t->role == PIM_ROLE_OPERAND) {
+      uint64_t *src = (uint64_t *)malloc((size_t)t->num_elements * sizeof *src);
+      if (!src) {
+        fprintf(stderr, "[pim-runtime] ERROR: no memory to read out tensor %d\n", tid);
+        exit(1);
+      }
+      size_t ns = 0;
+      long long off_map = 0;
+      for (int64_t e = 0; e < t->num_elements; e++) {
+        int la, ha, ra, ca, oa;
+        int64_t sa;
+        if (!map_slot(&from, e, &la, &sa)) {
+          off_map++;
+          continue;
+        }
+        slab_word(t, sa, &ha, &ra, &ca, &oa);
+        src[ns++] = word_key(from_all ? 0 : la, ha, ra, ca);
+      }
+      ns = sort_unique(src, ns);
+      for (size_t i = 0; i < ns; i++)
+        emit_word(fp, "R", t, src[i]);
+      fprintf(stderr, "[pim-runtime] Move t%d: elements %d read_out %lld off_map %lld R %zu "
+                      "merge_R 0 W 0\n", tid, t->num_elements, t->num_elements - off_map,
+              off_map, ns);
+      free(src);
+      continue;
+    }
+    size_t cap = (size_t)t->num_elements * (to_all ? (size_t)lanes : 1);
+    uint64_t *src = (uint64_t *)malloc(cap * sizeof *src),
+             *dst = (uint64_t *)malloc(cap * sizeof *dst),
+             *keep = (uint64_t *)malloc(cap * sizeof *keep);
+    if (!src || !dst || !keep) {
+      fprintf(stderr, "[pim-runtime] ERROR: no memory to move tensor %d\n", tid);
+      exit(1);
+    }
+    size_t ns = 0, nd = 0, nk = 0;
+    long long moved = 0, crossed = 0, stayed = 0, off_map = 0, overflow = 0;
+    for (int64_t e = 0; e < t->num_elements; e++) {
+      int la, lb, ha, ra, ca, oa, hb, rb, cb, ob;
+      int64_t sa, sb;
+      if (!map_slot(&from, e, &la, &sa) || !map_slot(to, e, &lb, &sb)) {
+        off_map++;
+        continue;
+      }
+      slab_word(t, sa, &ha, &ra, &ca, &oa);
+      slab_word(t, sb, &hb, &rb, &cb, &ob);
+      if (ra >= t->lane_row_count || rb >= t->lane_row_count) {
+        overflow++;
+        continue;
+      }
+      for (int l = to_all ? 0 : lb; l < (to_all ? lanes : lb + 1); l++) {
+        int from_lane = from_all ? l : la;
+        if (from_lane == l && sa == sb) {
+          keep[nk++] = word_key(l, hb, rb, cb);
+          stayed++;
+          continue;
+        }
+        src[ns++] = word_key(from_lane, ha, ra, ca);
+        dst[nd++] = word_key(l, hb, rb, cb);
+        moved++;
+        crossed += from_lane != l;
+      }
+    }
+    ns = sort_unique(src, ns);
+    nd = sort_unique(dst, nd);
+    nk = sort_unique(keep, nk);
+    size_t merge = 0;
+    for (size_t i = 0; i < ns; i++)
+      emit_word(fp, "R", t, src[i]);
+    for (size_t i = 0; i < nd; i++)
+      if (has_key(keep, nk, dst[i]) && !has_key(src, ns, dst[i])) {
+        emit_word(fp, "R", t, dst[i]);
+        merge++;
+      }
+    for (size_t i = 0; i < nd; i++)
+      emit_word(fp, "W", t, dst[i]);
+    fprintf(stderr, "[pim-runtime] Move t%d: elements %d moved %lld lane_changed %lld "
+                    "stayed %lld off_map %lld overflow %lld R %zu merge_R %zu W %zu\n",
+            tid, t->num_elements, moved, crossed, stayed, off_map, overflow, ns, merge, nd);
+    free(src);
+    free(dst);
+    free(keep);
+  }
+  fclose(fp);
+  return 0;
 }
 
 /* The element's physical tuple: its slot in the executing lane's slab when the tensor has
@@ -707,6 +908,7 @@ void pim_init(const char *trace_file) {
     placement_fp = fopen(dump, "a");
   if (placement_fp)
     fprintf(placement_fp, "# run %s\n", trace_file);
+  memset(incoming, 0, sizeof incoming);
 
   check_compiler_dq_bits("pim-runtime", cfg_dq_bits);
   check_layout_rec_words("pim-runtime");
@@ -728,7 +930,7 @@ void pim_init(const char *trace_file) {
   }
   memset(&stats, 0, sizeof stats);
   memset(storage, 0, sizeof storage);
-  launch_nargs = -1;
+  launch.nargs = -1;
   memset(&warned, 0, sizeof warned);
   g_ord_lane = -1;
   g_ord_disp = UINT64_MAX;
@@ -984,7 +1186,7 @@ void pim_finalize(void) {
   fprintf(stderr, "[pim-runtime]   Lane-placed accesses            : %" PRIu64 "\n",
           stats.lane_placed);
   if ((int)__pim_storage_count > 0) {
-    if (launch_nargs < 0)
+    if (launch.nargs < 0)
       fprintf(stderr, "[pim-runtime] WARN the kernel states storage maps, and no launch "
                       "resolved them, so every slot stayed in first-touch order.\n");
     fprintf(stderr, "[pim-runtime]   Storage: compiler-placed %" PRIu64 ", off map %" PRIu64
