@@ -38,6 +38,10 @@ void pim_init(const char *trace_file);
 int pim_register_tensor(void *ptr, const int *dims, int ndims, int elem_size,
                         pim_role_t role);
 
+/* The launch being replayed: the kernel's arguments in order, a pointer as 0, and the grid.
+ * The kernel's storage maps resolve against it. Call after registering the tensors. */
+void pim_set_launch(const int64_t *args, int nargs, int gx, int gy, int gz);
+
 /* Set the current computation phase */
 void pim_set_phase(pim_phase_t phase);
 

@@ -75,7 +75,47 @@ __attribute__((weak)) extern const int32_t __pim_dq_bits;
  * with the configured banks shifts the charge by their ratio. */
 __attribute__((weak)) extern const int32_t __pim_lanes;
 
+/* The storage table (emitPimStorageTable): per pointer argument, the slot each value takes in
+ * its lane, stated by im-storage-layout. A record is a head, then PIM_STORAGE_MAX_TERMS terms,
+ * tiles first, then each tile's (lane, register) image per bit. The element offset splits into
+ * the terms by their strides, a tile's bits give the lane and the register rank, and an
+ * iteration term adds its coordinate times the register count times the extents below it.
+ * TRAP: the widths must equal kStore* in IMArtifact.cpp, in a DIFFERENT submodule, which the
+ * runtime checks through __pim_storage_rec_words. */
+#define PIM_STORAGE_MAX_TERMS 9
+#define PIM_STORAGE_TERM_WORDS 13
+#define PIM_STORAGE_MAX_TILES 3
+#define PIM_STORAGE_MAX_BITS 20
+#define PIM_STORAGE_HEAD_WORDS 6
+#define PIM_STORAGE_REC_WORDS \
+  (PIM_STORAGE_HEAD_WORDS + PIM_STORAGE_MAX_TERMS * PIM_STORAGE_TERM_WORDS + \
+   PIM_STORAGE_MAX_TILES * PIM_STORAGE_MAX_BITS * 2)
+/* Head words. flags: 1 when two accesses state different maps, 2 when an access is outside
+ * the model. num_terms is -1 when no access states a map. */
+#define PIM_SW_ARG 0
+#define PIM_SW_FLAGS 1
+#define PIM_SW_NUM_TERMS 2
+#define PIM_SW_REG_BITS 3
+#define PIM_SW_BASE 4
+#define PIM_SW_NUM_TILES 5
+/* Term words. kind 0 is a tile dimension, 1 a loop's iteration, 2 a program id (dim its
+ * axis). A stride or a loop's upper bound is a factor times up to three kernel arguments,
+ * -1 for none. */
+#define PIM_ST_KIND 0
+#define PIM_ST_DIM 1
+#define PIM_ST_EXTENT 2
+#define PIM_ST_STRIDE 3
+#define PIM_ST_LB 7
+#define PIM_ST_UB 8
+#define PIM_ST_STEP 12
+__attribute__((weak)) extern const int32_t __pim_storage_table[PIM_STORAGE_REC_WORDS];
+__attribute__((weak)) extern const int32_t __pim_storage_count;
+__attribute__((weak)) extern const int32_t __pim_storage_rec_words;
+
 #ifdef PIM_LAYOUT_TABLE_DEFINE
+const int32_t __pim_storage_table[PIM_STORAGE_REC_WORDS] = {0};
+const int32_t __pim_storage_count = 0;
+const int32_t __pim_storage_rec_words = 0;
 const int32_t __pim_layout_table[PIM_LAYOUT_REC_WORDS] = {0};
 const int32_t __pim_layout_count = 0;
 const int32_t __pim_layout_rec_words = 0;
