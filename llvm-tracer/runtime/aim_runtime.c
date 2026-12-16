@@ -226,6 +226,16 @@ typedef struct {
 static cmd_list_t lane_list[AIM_BANKS], chan_list[AIM_CHANNELS];
 static int cur_pid = -1;
 
+/* Host writes into the banks, as CENT's W MEM lines: one per burst a store touches, at the bank
+ * that holds the value, in the order the instances issue them. They reach single banks, so they
+ * stay apart from the all-bank commands and are written before them. */
+typedef struct {
+  int ch, bank, row;
+  int64_t burst;
+} host_w_t;
+static host_w_t *host_w;
+static size_t host_n, host_cap;
+
 static void push(cmd_list_t *l, char op, int size, int row, int64_t burst) {
   if (l->n == l->cap) {
     l->cap = l->cap ? 2 * l->cap : 256;
@@ -300,6 +310,32 @@ static void trace_access_range(uint64_t addr, uint64_t size, int is_write) {
       push(L, is_write ? 'R' : 'B', 0, 0, -1);
       continue;
     }
+    if (is_write && t->role == ROLE_STREAMED) {
+      int ulane;
+      int64_t slot;
+      if (!storage[ti].valid || !map_slot(&storage[ti], e, &ulane, &slot)) {
+        stats.off_map++;
+        continue;
+      }
+      if (map_states(&storage[ti], 1) && ulane != lane)
+        stats.lane_off++;
+      int ch = cur_pid & ((1 << channel_bits) - 1);
+      int row = t->row_base + (int)(slot / AIM_ROW_VALUES);
+      int64_t burst = (slot % AIM_ROW_VALUES) / AIM_BURST;
+      if (host_n && host_w[host_n - 1].ch == ch && host_w[host_n - 1].bank == lane &&
+          host_w[host_n - 1].row == row && host_w[host_n - 1].burst == burst)
+        continue;
+      if (host_n == host_cap) {
+        host_cap = host_cap ? 2 * host_cap : 1024;
+        host_w = (host_w_t *)realloc(host_w, host_cap * sizeof *host_w);
+        if (!host_w) {
+          fprintf(stderr, "[aim-runtime] ERROR: no memory for host writes\n");
+          exit(1);
+        }
+      }
+      host_w[host_n++] = (host_w_t){ch, lane, row, burst};
+      continue;
+    }
     if (is_write)
       continue;
     if (t->role == ROLE_OPERAND) {
@@ -361,6 +397,7 @@ void aim_init(const char *trace_file) {
   }
   memset(&stats, 0, sizeof stats);
   num_tensors = compute_phase = next_row = channel_bits = 0;
+  host_n = 0;
   cur_pid = -1;
   launch_nargs = -1;
   for (int c = 0; c < AIM_CHANNELS; c++)
@@ -387,6 +424,8 @@ void aim_finalize(void) {
     return;
   close_instance();
   cur_pid = -1;
+  for (size_t i = 0; i < host_n; i++)
+    fprintf(trace_fp, "W MEM %d %d %d\n", host_w[i].ch, host_w[i].bank, host_w[i].row);
   /* Channels whose lists agree share each command on one mask. */
   int done[AIM_CHANNELS] = {0}, groups = 0;
   uint64_t commands = 0;
@@ -416,9 +455,9 @@ void aim_finalize(void) {
   fprintf(trace_fp, "AiM EOC\n");
   fclose(trace_fp);
   trace_fp = NULL;
-  fprintf(stderr, "[aim-runtime] AiM: commands %" PRIu64 ", channel groups %d, instances %" PRIu64
-                  ", lanes disagree %" PRIu64 ", off map %" PRIu64 ", lane off %" PRIu64
-                  ", overflow %" PRIu64 "\n",
-          commands, groups, stats.instances, stats.lane_mismatch, stats.off_map, stats.lane_off,
-          stats.overflow);
+  fprintf(stderr, "[aim-runtime] AiM: commands %" PRIu64 ", host writes %zu, channel groups %d, "
+                  "instances %" PRIu64 ", lanes disagree %" PRIu64 ", off map %" PRIu64
+                  ", lane off %" PRIu64 ", overflow %" PRIu64 "\n",
+          commands, host_n, groups, stats.instances, stats.lane_mismatch, stats.off_map,
+          stats.lane_off, stats.overflow);
 }
