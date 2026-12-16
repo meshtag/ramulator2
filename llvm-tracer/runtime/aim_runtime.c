@@ -39,7 +39,7 @@ static aim_tensor_t tensors[MAX_TENSORS];
 static int num_tensors, compute_phase, next_row;
 static FILE *trace_fp;
 static struct {
-  uint64_t lane_mismatch, off_map, lane_off, overflow, instances;
+  uint64_t lane_mismatch, off_map, lane_off, overflow, instances, other_devices;
 } stats;
 
 /* ---- The compiler's storage maps, resolved as pim_runtime.c resolves them ---------------- */
@@ -290,6 +290,12 @@ static int find_tensor(uint64_t addr) {
 static void trace_access_range(uint64_t addr, uint64_t size, int is_write) {
   if (!compute_phase)
     return;
+  /* Program ids y and z name the device, and the trace is device 0's, the share a device-level
+   * plan prices. */
+  if (__pim_get_program_id_y() != 0 || __pim_get_program_id_z() != 0) {
+    stats.other_devices++;
+    return;
+  }
   int pid = __pim_get_program_id(), lane = __pim_get_bank_id();
   if (pid != cur_pid) {
     close_instance();
@@ -457,7 +463,8 @@ void aim_finalize(void) {
   trace_fp = NULL;
   fprintf(stderr, "[aim-runtime] AiM: commands %" PRIu64 ", host writes %zu, channel groups %d, "
                   "instances %" PRIu64 ", lanes disagree %" PRIu64 ", off map %" PRIu64
-                  ", lane off %" PRIu64 ", overflow %" PRIu64 "\n",
+                  ", lane off %" PRIu64 ", overflow %" PRIu64 ", other devices' accesses %" PRIu64
+                  "\n",
           commands, host_n, groups, stats.instances, stats.lane_mismatch, stats.off_map,
-          stats.lane_off, stats.overflow);
+          stats.lane_off, stats.overflow, stats.other_devices);
 }
