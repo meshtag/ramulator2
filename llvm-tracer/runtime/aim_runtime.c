@@ -51,11 +51,13 @@ typedef struct {
   int tile[PIM_STORAGE_MAX_TERMS], bits[PIM_STORAGE_MAX_TERMS], chbits[PIM_STORAGE_MAX_TERMS];
   int channels_log2; /* the channel bits the x program id's terms state, 0 without them */
   int chans_stated;  /* how many of them the terms hold, the rest a copy in each channel */
+  int device_axes;   /* the program id axes (bit 1 y, bit 2 z) its terms state as the device */
+  int64_t devices;   /* the devices those terms spread it over */
   const int32_t *img;
 } storage_map_t;
 static storage_map_t storage[MAX_TENSORS];
 static int64_t launch_args[32];
-static int launch_nargs = -1, launch_grid[3], channel_bits;
+static int launch_nargs = -1, launch_grid[3], channel_bits, device_axes;
 
 static int sym(const int32_t *w, int64_t *out) {
   int64_t v = w[0];
@@ -82,6 +84,7 @@ static int resolve(const int32_t *rec, storage_map_t *out) {
   if (n < 0 || n > PIM_STORAGE_MAX_TERMS)
     return 0;
   storage_map_t m = {0};
+  m.devices = 1;
   int64_t mult = (int64_t)1 << rec[PIM_SW_REG_BITS];
   int ok = 1, tiles = 0;
   for (int j = 0; j < n && ok; j++) {
@@ -102,9 +105,14 @@ static int resolve(const int32_t *rec, storage_map_t *out) {
       int axis = t[PIM_ST_DIM];
       m.extent[j] = axis >= 0 && axis < 3 ? pim_pid_digit_extent(launch_grid[axis], t) : 0;
       m.chbits[j] = pim_pid_digit_channel_bits(t);
-      m.chans_stated += m.chbits[j];
-      if (t[PIM_ST_CHANNEL_BITS])
-        m.channels_log2 = t[PIM_ST_CHANNEL_BITS];
+      if (axis == 0) {
+        m.chans_stated += m.chbits[j];
+        if (t[PIM_ST_CHANNEL_BITS])
+          m.channels_log2 = t[PIM_ST_CHANNEL_BITS];
+      } else if (m.chbits[j]) { /* a device axis: its coordinate picks the device, no slot */
+        m.device_axes |= 1 << axis;
+        m.devices *= m.extent[j] > 0 ? m.extent[j] : 1;
+      }
     }
     m.mult[j] = mult;
     int64_t per = m.extent[j] > 0 ? m.extent[j] : 1;
@@ -184,7 +192,7 @@ void pim_set_launch(const int64_t *args, int nargs, int gx, int gy, int gz) {
   launch_grid[1] = gy;
   launch_grid[2] = gz;
   memset(storage, 0, sizeof storage);
-  channel_bits = 0;
+  channel_bits = device_axes = 0;
   if ((int)__pim_storage_rec_words != PIM_STORAGE_REC_WORDS) {
     fprintf(stderr, "[aim-runtime] ERROR: the kernel states no storage maps of this runtime's "
                     "width (%d words), compile it with im_storage_layout\n",
@@ -198,6 +206,7 @@ void pim_set_launch(const int64_t *args, int nargs, int gx, int gy, int gz) {
       continue;
     if (storage[tid].channels_log2)
       channel_bits = storage[tid].channels_log2;
+    device_axes |= storage[tid].device_axes;
   }
   if ((1 << channel_bits) > AIM_CHANNELS) {
     fprintf(stderr, "[aim-runtime] ERROR: %d channels, the device has %d\n", 1 << channel_bits,
@@ -210,7 +219,7 @@ void pim_set_launch(const int64_t *args, int nargs, int gx, int gy, int gz) {
     if (t->role != ROLE_STREAMED || !storage[i].valid)
       continue;
     int64_t units = (map_states_lanes(&storage[i]) ? AIM_BANKS : 1) *
-                    ((int64_t)1 << storage[i].chans_stated);
+                    ((int64_t)1 << storage[i].chans_stated) * storage[i].devices;
     int64_t share = (t->n + units - 1) / units;
     t->row_base = next_row;
     t->rows = (int)((share + AIM_ROW_VALUES - 1) / AIM_ROW_VALUES);
@@ -296,9 +305,10 @@ static int find_tensor(uint64_t addr) {
 static void trace_access_range(uint64_t addr, uint64_t size, int is_write) {
   if (!compute_phase)
     return;
-  /* Program ids y and z name the device, and the trace is device 0's, the share a device-level
-   * plan prices. */
-  if (__pim_get_program_id_y() != 0 || __pim_get_program_id_z() != 0) {
+  /* Where the storage maps state program id y or z as the device, the trace is device 0's, the
+   * share a device-level plan prices. */
+  if ((device_axes & 2 && __pim_get_program_id_y() != 0) ||
+      (device_axes & 4 && __pim_get_program_id_z() != 0)) {
     stats.other_devices++;
     return;
   }
@@ -408,7 +418,7 @@ void aim_init(const char *trace_file) {
     exit(1);
   }
   memset(&stats, 0, sizeof stats);
-  num_tensors = compute_phase = next_row = channel_bits = 0;
+  num_tensors = compute_phase = next_row = channel_bits = device_axes = 0;
   host_n = 0;
   cur_pid = -1;
   launch_nargs = -1;

@@ -108,9 +108,11 @@ __attribute__((weak)) extern const int32_t __pim_lanes;
 #define PIM_ST_LB 7
 #define PIM_ST_UB 8
 #define PIM_ST_STEP 12
-/* A program id has no lower bound, so on the x program id that word gives the low bits that
- * pick the channel (im_channels), 0 for one channel. */
+/* A program id has no lower bound, so that word gives the bits of it that pick a unit: on the x
+ * program id the low bits that pick the channel (im_channels), 0 for one channel, and on y or z
+ * 31, every bit, when the axis names the device (im_device_axes). */
 #define PIM_ST_CHANNEL_BITS 7
+#define PIM_ST_DEVICE_BITS 31
 /* And a program id's term may be a digit of it, bits [shift, shift + width) as a division and
  * a remainder by powers of two cut it: shift where a loop keeps its bound's first argument, width
  * where its second, both -1 for the whole program id (and a width of -1 for the rest of it). */

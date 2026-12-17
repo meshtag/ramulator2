@@ -269,14 +269,17 @@ static int storage_resolve_record(const int32_t *rec, const pim_launch_t *l, sto
       int axis = t[PIM_ST_DIM];
       m.extent[j] = axis >= 0 && axis < 3 ? pim_pid_digit_extent(l->grid[axis], t) : 0;
       m.chbits[j] = pim_pid_digit_channel_bits(t);
-      /* A digit holding part of the channel bits places by two terms, which only the AiM
-       * runtime reads. */
-      ok = ok && (!m.chbits[j] || m.chbits[j] == t[PIM_ST_CHANNEL_BITS]);
+      /* A digit holding part of the channel bits places by two terms, and a y or z axis may
+       * name the device. Only the AiM runtime reads either. */
+      if (axis == 0)
+        ok = ok && (!m.chbits[j] || m.chbits[j] == t[PIM_ST_CHANNEL_BITS]);
+      else
+        ok = ok && !t[PIM_ST_CHANNEL_BITS];
     }
     m.mult[j] = mult;
     /* A channel's instances number its slots, so the next term steps over one channel's. */
     int64_t per = m.extent[j] > 0 ? m.extent[j] : 1;
-    mult *= (per + (1 << m.chbits[j]) - 1) >> m.chbits[j];
+    mult *= (per + ((int64_t)1 << m.chbits[j]) - 1) >> m.chbits[j];
   }
   /* Largest stride first, then each stride must clear everything the smaller ones reach. Of
    * equal strides the wider term first, since a term of extent 1 is always 0 and must not take
