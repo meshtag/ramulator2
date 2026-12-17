@@ -474,6 +474,9 @@ static uint64_t g_access_ord = 0;
  * PE (Lee et al. ISCA'21). g_grf_a holds the executing lane's entries, most recently used
  * first, and empties when the lane or the dispatch changes. */
 #define PIM_GRF_A_ENTRIES 8
+/* GRF_B holds a PE's accumulator, also eight 256-bit entries, and no PIM command reloads
+ * it, so a kernel whose accumulator outgrows it cannot run as written. */
+#define PIM_GRF_B_ENTRIES 8
 static uint64_t g_grf_a[PIM_GRF_A_ENTRIES];
 static int g_grf_a_used = 0;
 /* Every (lane, operand word, dispatch) delivered so far, so that a re-read is known. */
@@ -1044,6 +1047,15 @@ void pim_init(const char *trace_file) {
                     "runtime models a PE per bank pair, %d lanes on %d banks\n",
             (int)__pim_lanes, cfg_num_lanes, cfg_num_flat_banks);
     exit(1);
+  }
+  {
+    int grf_b = PIM_GRF_B_ENTRIES * (cfg_dq_bits / cfg_data_width_bits);
+    if ((int)__pim_acc_cells_per_lane > grf_b) {
+      fprintf(stderr, "[pim-runtime] ERROR: the kernel keeps %d accumulator values a lane, "
+                      "and GRF_B holds %d, with no command to reload it\n",
+              (int)__pim_acc_cells_per_lane, grf_b);
+      exit(1);
+    }
   }
   memset(&stats, 0, sizeof stats);
   memset(storage, 0, sizeof storage);

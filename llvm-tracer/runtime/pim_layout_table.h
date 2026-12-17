@@ -75,6 +75,10 @@ __attribute__((weak)) extern const int32_t __pim_dq_bits;
  * with the configured banks shifts the charge by their ratio. */
 __attribute__((weak)) extern const int32_t __pim_lanes;
 
+/* The values one lane keeps in its widest loop-carried accumulator, 0 when no store drains
+ * one. pim_runtime refuses a count past GRF_B, which no command reloads. */
+__attribute__((weak)) extern const int32_t __pim_acc_cells_per_lane;
+
 /* The storage table (emitPimStorageTable): per pointer argument, the slot each value takes in
  * its lane, stated by im-storage-layout. A record is a head, then PIM_STORAGE_MAX_TERMS terms,
  * tiles first, then each tile's (lane, register) image per bit. The element offset splits into
@@ -148,6 +152,7 @@ const int32_t __pim_layout_count = 0;
 const int32_t __pim_layout_rec_words = 0;
 const int32_t __pim_dq_bits = 0;
 const int32_t __pim_lanes = 0;
+const int32_t __pim_acc_cells_per_lane = 0;
 const int32_t __pim_persistent = 0;
 const int32_t __pim_layout_scheme = 0;
 const int32_t __pim_placement_align = 0;
