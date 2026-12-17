@@ -305,7 +305,7 @@ typedef struct {
   size_t n, cap;
 } cmd_list_t;
 static cmd_list_t lane_list[AT_LANES], chan_list[AT_CHANNELS], block;
-static int cur_pid = -1;
+static int cur_pid = -1, streams;
 static uint32_t instance_id;
 
 static at_cmd_t *push(cmd_list_t *l, at_cmd_t c) {
@@ -343,6 +343,7 @@ static void close_instance(void) {
   stats.instances++;
   size_t at[AT_LANES] = {0};
   int ch = cur_pid & ((1 << channel_bits) - 1);
+  push(&chan_list[ch], (at_cmd_t){'I', {0}, cur_pid, 0, 0}); /* where the instance starts */
   for (;;) {
     block.n = 0;
     for (int l = 0; l < AT_LANES; l++) {
@@ -542,6 +543,11 @@ int attacc_register_tensor(void *ptr, const int *dims, int ndims, int elem_size,
 
 void attacc_set_phase(int phase) { compute_phase = phase == 1; }
 
+/* With on, attacc_finalize writes each channel's commands instance by instance, an "ITEM
+ * <channel> <program id>" line before each, for a harness that schedules several instances of a
+ * channel as AttAcc's generator does. Kept across attacc_init. */
+void attacc_set_streams(int on) { streams = on != 0; }
+
 static const char *op_name(char op) {
   switch (op) {
   case 'M': return "PIM_MAC_AB";
@@ -559,6 +565,28 @@ void attacc_finalize(void) {
     return;
   close_instance();
   cur_pid = -1;
+  if (streams) {
+    uint64_t commands = 0;
+    for (int c = 0; c < AT_CHANNELS; c++)
+      for (size_t i = 0; i < chan_list[c].n; i++) {
+        const at_cmd_t *x = &chan_list[c].v[i];
+        if (x->op == 'I') {
+          fprintf(trace_fp, "ITEM %d %d\n", c, x->row);
+          continue;
+        }
+        fprintf(trace_fp, "%s 0x%08" PRIx64 "\n", op_name(x->op),
+                address(c, x->fv, x->op == 'M' ? x->row : 0, x->op == 'M' ? x->col : 0));
+        commands += x->op != 'B';
+      }
+    fclose(trace_fp);
+    trace_fp = NULL;
+    fprintf(stderr, "[attacc-runtime] AttAcc streams: commands %" PRIu64 ", instances %" PRIu64
+                    ", lanes disagree %" PRIu64 ", off map %" PRIu64 ", lane off %" PRIu64
+                    ", overflow %" PRIu64 ", buffer reads %" PRIu64 "\n",
+            commands, stats.instances, stats.lane_mismatch, stats.off_map, stats.lane_off,
+            stats.overflow, stats.buffer_reads);
+    return;
+  }
   size_t at[AT_CHANNELS] = {0};
   uint64_t commands = 0;
   int busy = 0;
@@ -573,6 +601,8 @@ void attacc_finalize(void) {
     for (int going = 1; going;) {
       going = 0;
       for (int c = 0; c < AT_CHANNELS; c++) {
+        while (at[c] < chan_list[c].n && chan_list[c].v[at[c]].op == 'I')
+          at[c]++;
         if (at[c] >= chan_list[c].n || chan_list[c].v[at[c]].op == 'B')
           continue;
         const at_cmd_t *x = &chan_list[c].v[at[c]++];
